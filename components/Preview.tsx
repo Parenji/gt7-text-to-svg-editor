@@ -16,6 +16,8 @@ interface PreviewProps {
   strokeWidth?: number
   fillColor?: string
   useTransparentFill?: boolean
+  /** Deve rispecchiare l'export: se differisce, l'anteprima mente. */
+  flattenCurves?: boolean
 }
 
 export default function Preview({ 
@@ -29,7 +31,8 @@ export default function Preview({
   mainColor = '#000000',
   strokeWidth = 2,
   fillColor = '#ff0000',
-  useTransparentFill = true
+  useTransparentFill = true,
+  flattenCurves = false
 }: PreviewProps) {
   const { t } = useI18n()
   const svgContent = useMemo(() => {
@@ -49,12 +52,14 @@ export default function Preview({
         strokeWidth,
         fillColor,
         useTransparentFill,
+        flattenCurves,
+        flattenSegments: 4,
       })
     } catch (error) {
       console.error('Errore nella generazione dell\'anteprima:', error)
       return null
     }
-  }, [text, font, fontSize, skew, tracking, textAlign, outlineMode, mainColor, strokeWidth, fillColor, useTransparentFill])
+  }, [text, font, fontSize, skew, tracking, textAlign, outlineMode, mainColor, strokeWidth, fillColor, useTransparentFill, flattenCurves])
 
   return (
     <div className="relative bg-white border-2 border-gray-300 rounded-lg overflow-hidden shadow-sm h-40 flex items-center justify-center">

@@ -1,4 +1,13 @@
 import opentype, { Font, Path } from 'opentype.js'
+import {
+  canonicalizePathData,
+  serializeCommands,
+  tightBounds,
+  transformCommands,
+  skewMatrix,
+  flattenCommands,
+  type PathCommand,
+} from './pathCanon'
 
 export interface FontData {
   font: Font
@@ -16,6 +25,17 @@ export interface SVGOptions {
   strokeWidth?: number
   fillColor?: string
   useTransparentFill?: boolean
+  /**
+   * Converte ogni curva in segmenti di linea. Aumenta la dimensione del file
+   * ma elimina del tutto la dipendenza dal supporto dei comandi di curva.
+   * Utile come modalita' di massima compatibilita' se il gioco mostra
+   * ancora artefatti.
+   */
+  flattenCurves?: boolean
+  /** Segmenti per curva quando flattenCurves e' attivo. */
+  flattenSegments?: number
+  /** Decimali massimi nei numeri del path. */
+  precision?: number
 }
 
 /**
@@ -54,6 +74,12 @@ export async function loadFontFromBuffer(
 
 /**
  * Converte il testo in SVG path usando opentype.js
+ *
+ * L'output e' volutamente "canonico" per il parser di GT7:
+ *   - solo comandi assoluti M / L / C / Z
+ *   - un parametro per comando (nessuna ripetizione implicita)
+ *   - nessun transform, nessuna notazione esponenziale
+ *   - viewBox con origine a 0 0 e coordinate positive
  */
 export function textToSVGPath(
   text: string,
@@ -71,6 +97,9 @@ export function textToSVGPath(
     strokeWidth = 2,
     fillColor = '#ff0000',
     useTransparentFill = true,
+    flattenCurves = false,
+    flattenSegments = 4,
+    precision = 2,
   } = options
 
   if (!text || text.length === 0) {
@@ -81,7 +110,6 @@ export function textToSVGPath(
   const lines = text.split('\n')
   const paths: Path[] = []
   let y = fontSize // Baseline per la prima riga
-  let firstCharLeftBearing = 0
 
   // Calcola larghezza di ogni riga (per allineamento). Usiamo la stessa logica di avanzamento
   // usata poi per generare i path.
@@ -116,12 +144,6 @@ export function textToSVGPath(
       const char = line[i]
       const glyph = font.charToGlyph(char)
 
-      // Per il primo carattere della prima riga, considera il leftSideBearing
-      if (lineIndex === 0 && i === 0 && glyph.leftSideBearing !== undefined) {
-        const leftBearing = glyph.leftSideBearing * (fontSize / font.unitsPerEm)
-        firstCharLeftBearing = Math.min(0, leftBearing) // Solo se negativo
-      }
-
       const path = glyph.getPath(lineOffsetX + x, y, fontSize)
       paths.push(path)
 
@@ -135,76 +157,57 @@ export function textToSVGPath(
     }
   }
 
-  // Combina tutti i path - usa toPathData() invece di toSVG() per ottenere solo i dati del path
-  let combinedPath = ''
-  paths.forEach((path) => {
-    combinedPath += path.toPathData(2) + ' '
-  })
-
-  // Calcola il bounding box combinato
-  let minX = Infinity
-  let minY = Infinity
-  let maxX = -Infinity
-  let maxY = -Infinity
-
-  paths.forEach((path) => {
-    const bbox = path.getBoundingBox()
-    if (bbox.x1 !== undefined && bbox.y1 !== undefined && 
-        bbox.x2 !== undefined && bbox.y2 !== undefined) {
-      minX = Math.min(minX, bbox.x1)
-      minY = Math.min(minY, bbox.y1)
-      maxX = Math.max(maxX, bbox.x2)
-      maxY = Math.max(maxY, bbox.y2)
+  // --- Costruzione del path in forma canonica -------------------------
+  // Ogni glifo viene canonicalizzato separatamente e i sottopath vengono
+  // concatenati come comandi, non come stringhe: cosi' non esiste alcun
+  // punto in cui un separatore mancante possa far slittare i parametri.
+  const allCommands: PathCommand[] = []
+  for (const path of paths) {
+    const raw = path.toPathData(6)
+    if (!raw) continue
+    for (const cmd of canonicalizePathData(raw, { precision: 6 }).commands) {
+      allCommands.push(cmd)
     }
+  }
+
+  // Lo skew e' una trasformazione affine: applichiamola ai punti, cosi' il
+  // file esportato non contiene alcun attributo transform (che GT7 ignora).
+  // CORREZIONE: la versione precedente riscriveva i parametri assumendo che
+  // ogni comando fosse una coppia x,y, corrompendo H/V e le curve.
+  let commands = allCommands
+  if (skew !== 0) {
+    commands = transformCommands(commands, skewMatrix(skew))
+  }
+  if (flattenCurves) {
+    commands = flattenCommands(commands, flattenSegments)
+  }
+
+  // --- viewBox: origine a 0 0, coordinate positive --------------------
+  let bounds = tightBounds(commands)
+  if (!bounds) {
+    bounds = { x1: 0, y1: 0, x2: Math.max(maxWidth, 1), y2: Math.max(y, fontSize) }
+  }
+
+  // Margine di sicurezza per tenere conto di stroke e arrotondamenti
+  const strokeAllowance = outlineMode ? strokeWidth / 2 + 1 : 0
+  const padding = fontSize * 0.05 + strokeAllowance
+
+  const viewBoxX = bounds.x1 - padding
+  const viewBoxY = bounds.y1 - padding
+  const width = bounds.x2 - bounds.x1 + padding * 2
+  const height = bounds.y2 - bounds.y1 + padding * 2
+
+  // Trasliamo la geometria cosi' che il viewBox parta da 0 0.
+  // Un viewBox con origine negativa e' legale in SVG ma e' un caso che
+  // alcuni parser limitati gestiscono male.
+  const translated = transformCommands(commands, {
+    a: 1, b: 0, c: 0, d: 1, e: -viewBoxX, f: -viewBoxY,
   })
+  const combinedPath = serializeCommands(translated, precision)
 
-  // Se non abbiamo un bounding box valido, usa valori di default
-  if (!isFinite(minX) || !isFinite(minY) || !isFinite(maxX) || !isFinite(maxY)) {
-    minX = 0
-    minY = 0
-    maxX = maxWidth
-    maxY = y + fontSize * 0.1
-  }
+  const vbWidth = roundTo(width, 3)
+  const vbHeight = roundTo(height, 3)
 
-  // Assicurati che il bounding box includa almeno l'origine e il leftSideBearing del primo carattere
-  // e la fine del testo
-  minX = Math.min(minX, 0, firstCharLeftBearing)
-  minY = Math.min(minY, 0)
-  maxX = Math.max(maxX, maxWidth) // Usa la larghezza massima calcolata
-  maxY = Math.max(maxY, y + fontSize * 0.1) // y è l'ultima baseline, aggiungi spazio per caratteri bassi
-
-  // Se applichiamo skewX sul path, il bounding box deve includere anche la trasformazione,
-  // altrimenti il contenuto può venire tagliato ai bordi.
-  if (skew !== 0) {
-    const rad = (skew * Math.PI) / 180
-    const t = Math.tan(rad)
-
-    const candidates = [
-      minX + t * minY,
-      minX + t * maxY,
-      maxX + t * minY,
-      maxX + t * maxY,
-    ]
-
-    minX = Math.min(...candidates)
-    maxX = Math.max(...candidates)
-  }
-
-  // Aggiungi padding controllato per ottimizzare lo spazio
-  const padding = fontSize * 0.15 // Ridotto da 0.3 a 0.15 (15% invece di 30%)
-  const width = maxX - minX + padding * 2
-  const height = maxY - minY + padding * 2
-  const viewBoxX = minX - padding
-  const viewBoxY = minY - padding
-
-  // Applica skew direttamente alle coordinate del path (flattening per GT7)
-  if (skew !== 0) {
-    combinedPath = applySkewToPathData(combinedPath, skew)
-  }
-
-  // Normalizza path data per GT7: comandi assoluti + rounding
-  combinedPath = normalizePathDataForGt7(combinedPath, 2)
-  
   let pathAttributes = ''
   if (outlineMode) {
     if (useTransparentFill) {
@@ -216,12 +219,16 @@ export function textToSVGPath(
     pathAttributes = `fill="${color}"`
   }
 
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="${viewBoxX} ${viewBoxY} ${width} ${height}">
-  ${backgroundColor !== 'transparent' ? `<rect x="${viewBoxX}" y="${viewBoxY}" width="${width}" height="${height}" fill="${backgroundColor}"/>` : ''}
-  <path d="${combinedPath.trim()}" ${pathAttributes}/>
-</svg>`
+  const background = backgroundColor !== 'transparent'
+    ? `<rect x="0" y="0" width="${vbWidth}" height="${vbHeight}" fill="${backgroundColor}"/>`
+    : ''
 
-  return svg
+  return `<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="${vbWidth}" height="${vbHeight}" viewBox="0 0 ${vbWidth} ${vbHeight}">${background}<path d="${combinedPath}" ${pathAttributes}/></svg>`
+}
+
+function roundTo(n: number, decimals: number): number {
+  const p = Math.pow(10, decimals)
+  return Math.round(n * p) / p
 }
 
 /**
@@ -297,322 +304,24 @@ export function downloadSVG(svgContent: string, filename: string = 'export.svg')
 }
 
 /**
- * Normalizza path data per GT7: converte comandi relativi in assoluti e arrotonda decimali
+ * Normalizza path data per GT7: converte comandi relativi in assoluti,
+ * elimina le ripetizioni implicite e arrotonda i decimali.
+ *
+ * Nota: questa funzione e' ora un wrapper sottile attorno al
+ * canonicalizzatore verificato in lib/pathCanon.ts. La versione precedente
+ * riscriveva i parametri assumendo che ogni comando fosse una coppia x,y,
+ * il che corrompeva H/V, gli archi e le curve ripetute.
  */
 export function normalizePathDataForGt7(d: string, decimals: number): string {
-  const tokens = tokenizePathData(d)
-  let i = 0
-  let cx = 0
-  let cy = 0
-  let sx = 0
-  let sy = 0
-
-  let prevCmd = ''
-  let prevCubicX2 = 0
-  let prevCubicY2 = 0
-  let prevQuadX1 = 0
-  let prevQuadY1 = 0
-
-  const out: string[] = []
-  const pushNum = (n: number) => {
-    const p = Math.pow(10, decimals)
-    const v = Math.round(n * p) / p
-    out.push(Number.isFinite(v) ? String(v) : '0')
-  }
-
-  const nextNum = () => {
-    const t = tokens[i++]
-    return typeof t === 'number' ? t : 0
-  }
-
-  while (i < tokens.length) {
-    const t = tokens[i++]
-    if (typeof t !== 'string') continue
-    const cmd = t
-    const lower = cmd.toLowerCase()
-    const isRel = cmd === lower
-
-    if (lower === 'm') {
-      const x = nextNum()
-      const y = nextNum()
-      cx = isRel ? cx + x : x
-      cy = isRel ? cy + y : y
-      sx = cx
-      sy = cy
-      out.push('M')
-      pushNum(cx)
-      pushNum(cy)
-      while (i < tokens.length && typeof tokens[i] === 'number') {
-        const lx = nextNum()
-        const ly = nextNum()
-        cx = isRel ? cx + lx : lx
-        cy = isRel ? cy + ly : ly
-        out.push('L')
-        pushNum(cx)
-        pushNum(cy)
-      }
-      continue
-    }
-
-    if (lower === 'z') {
-      out.push('Z')
-      cx = sx
-      cy = sy
-      prevCmd = 'Z'
-      continue
-    }
-
-    if (lower === 'l') {
-      out.push('L')
-      while (i < tokens.length && typeof tokens[i] === 'number') {
-        const x = nextNum()
-        const y = nextNum()
-        cx = isRel ? cx + x : x
-        cy = isRel ? cy + y : y
-        pushNum(cx)
-        pushNum(cy)
-      }
-      prevCmd = 'L'
-      continue
-    }
-
-    if (lower === 'h') {
-      out.push('L')
-      while (i < tokens.length && typeof tokens[i] === 'number') {
-        const x = nextNum()
-        cx = isRel ? cx + x : x
-        pushNum(cx)
-        pushNum(cy)
-      }
-      prevCmd = 'L'
-      continue
-    }
-
-    if (lower === 'v') {
-      out.push('L')
-      while (i < tokens.length && typeof tokens[i] === 'number') {
-        const y = nextNum()
-        cy = isRel ? cy + y : y
-        pushNum(cx)
-        pushNum(cy)
-      }
-      prevCmd = 'L'
-      continue
-    }
-
-    if (lower === 'c') {
-      out.push('C')
-      while (i < tokens.length && typeof tokens[i] === 'number') {
-        const x1 = nextNum()
-        const y1 = nextNum()
-        const x2 = nextNum()
-        const y2 = nextNum()
-        const x = nextNum()
-        const y = nextNum()
-
-        const ax1 = isRel ? cx + x1 : x1
-        const ay1 = isRel ? cy + y1 : y1
-        const ax2 = isRel ? cx + x2 : x2
-        const ay2 = isRel ? cy + y2 : y2
-        cx = isRel ? cx + x : x
-        cy = isRel ? cy + y : y
-
-        pushNum(ax1)
-        pushNum(ay1)
-        pushNum(ax2)
-        pushNum(ay2)
-        pushNum(cx)
-        pushNum(cy)
-
-        prevCubicX2 = ax2
-        prevCubicY2 = ay2
-        prevCmd = 'C'
-      }
-      continue
-    }
-
-    if (lower === 's') {
-      out.push('C')
-      while (i < tokens.length && typeof tokens[i] === 'number') {
-        const x2 = nextNum()
-        const y2 = nextNum()
-        const x = nextNum()
-        const y = nextNum()
-
-        const reflectedX1 = prevCmd === 'C' ? 2 * cx - prevCubicX2 : cx
-        const reflectedY1 = prevCmd === 'C' ? 2 * cy - prevCubicY2 : cy
-
-        const ax2 = isRel ? cx + x2 : x2
-        const ay2 = isRel ? cy + y2 : y2
-        cx = isRel ? cx + x : x
-        cy = isRel ? cy + y : y
-
-        pushNum(reflectedX1)
-        pushNum(reflectedY1)
-        pushNum(ax2)
-        pushNum(ay2)
-        pushNum(cx)
-        pushNum(cy)
-
-        prevCubicX2 = ax2
-        prevCubicY2 = ay2
-        prevCmd = 'C'
-      }
-      continue
-    }
-
-    if (lower === 'q') {
-      out.push('Q')
-      while (i < tokens.length && typeof tokens[i] === 'number') {
-        const x1 = nextNum()
-        const y1 = nextNum()
-        const x = nextNum()
-        const y = nextNum()
-
-        const ax1 = isRel ? cx + x1 : x1
-        const ay1 = isRel ? cy + y1 : y1
-        cx = isRel ? cx + x : x
-        cy = isRel ? cy + y : y
-
-        pushNum(ax1)
-        pushNum(ay1)
-        pushNum(cx)
-        pushNum(cy)
-
-        prevQuadX1 = ax1
-        prevQuadY1 = ay1
-        prevCmd = 'Q'
-      }
-      continue
-    }
-
-    if (lower === 't') {
-      out.push('Q')
-      while (i < tokens.length && typeof tokens[i] === 'number') {
-        const x = nextNum()
-        const y = nextNum()
-
-        const reflectedX1 = prevCmd === 'Q' ? 2 * cx - prevQuadX1 : cx
-        const reflectedY1 = prevCmd === 'Q' ? 2 * cy - prevQuadY1 : cy
-
-        cx = isRel ? cx + x : x
-        cy = isRel ? cy + y : y
-
-        pushNum(reflectedX1)
-        pushNum(reflectedY1)
-        pushNum(cx)
-        pushNum(cy)
-
-        prevQuadX1 = reflectedX1
-        prevQuadY1 = reflectedY1
-        prevCmd = 'Q'
-      }
-      continue
-    }
-
-    if (lower === 'a') {
-      out.push('A')
-      while (i < tokens.length && typeof tokens[i] === 'number') {
-        const rx = nextNum()
-        const ry = nextNum()
-        const rot = nextNum()
-        const laf = nextNum()
-        const sf = nextNum()
-        const x = nextNum()
-        const y = nextNum()
-        const ax = isRel ? cx + x : x
-        const ay = isRel ? cy + y : y
-        pushNum(rx)
-        pushNum(ry)
-        pushNum(rot)
-        out.push(String(laf ? 1 : 0))
-        out.push(String(sf ? 1 : 0))
-        pushNum(ax)
-        pushNum(ay)
-        cx = ax
-        cy = ay
-        prevCmd = 'A'
-      }
-      continue
-    }
-
-    out.push(cmd.toUpperCase())
-    while (i < tokens.length && typeof tokens[i] === 'number') {
-      pushNum(nextNum())
-    }
-    prevCmd = cmd.toUpperCase()
-  }
-
-  return out.join(' ')
-}
-
-function tokenizePathData(d: string): Array<string | number> {
-  const tokens: Array<string | number> = []
-  const re = /([a-zA-Z])|([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)/g
-  let m: RegExpExecArray | null
-  while ((m = re.exec(d)) !== null) {
-    if (m[1]) tokens.push(m[1])
-    else if (m[2]) tokens.push(Number(m[2]))
-  }
-  return tokens
+  return canonicalizePathData(d, { precision: decimals }).d
 }
 
 /**
- * Applica skewX alle coordinate del path (flattening per GT7)
+ * Applica uno skewX al path lavorando sui comandi assoluti.
+ * Deprecata: usare transformCommands() di pathCanon.
  */
-function applySkewToPathData(d: string, skewDeg: number): string {
-  const skewRad = (skewDeg * Math.PI) / 180
-  const tan = Math.tan(skewRad)
-  
-  const tokens = tokenizePathData(d)
-  let i = 0
-  const out: string[] = []
-  
-  const nextNum = () => {
-    const t = tokens[i++]
-    return typeof t === 'number' ? t : 0
-  }
-  
-  while (i < tokens.length) {
-    const t = tokens[i++]
-    if (typeof t !== 'string') continue
-    const cmd = t
-    const lower = cmd.toLowerCase()
-    
-    out.push(cmd)
-    
-    // Per ogni coppia di coordinate (x, y), applica skewX: x' = x + y * tan(skew)
-    // Nota: alcuni comandi come A (arc) hanno parametri diversi, quindi gestiamo caso per caso
-    if (lower === 'a') {
-      // Arc: rx ry x-axis-rotation large-arc-flag sweep-flag x y
-      while (i < tokens.length && typeof tokens[i] === 'number') {
-        const rx = nextNum()
-        const ry = nextNum()
-        const rot = nextNum()
-        const laf = nextNum()
-        const sf = nextNum()
-        const x = nextNum()
-        const y = nextNum()
-        const skewedX = x + y * tan
-        out.push(String(rx.toFixed(2)))
-        out.push(String(ry.toFixed(2)))
-        out.push(String(rot.toFixed(2)))
-        out.push(String(laf ? 1 : 0))
-        out.push(String(sf ? 1 : 0))
-        out.push(String(skewedX.toFixed(2)))
-        out.push(String(y.toFixed(2)))
-      }
-    } else {
-      // Per comandi standard (M, L, C, Q, S, T): coppie (x, y)
-      while (i < tokens.length && typeof tokens[i] === 'number') {
-        const x = nextNum()
-        const y = nextNum()
-        const skewedX = x + y * tan
-        out.push(String(skewedX.toFixed(2)))
-        out.push(String(y.toFixed(2)))
-      }
-    }
-  }
-  
-  return out.join(' ')
+export function applySkewToPathData(d: string, skewDeg: number): string {
+  const { commands } = canonicalizePathData(d, { precision: 6 })
+  const skewed = transformCommands(commands, skewMatrix(skewDeg))
+  return serializeCommands(skewed, 6)
 }

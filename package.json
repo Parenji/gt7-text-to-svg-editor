@@ -6,7 +6,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test:path": "node dev/test-pathcanon.js",
+    "test:export": "node dev/test-e2e-parity.js",
+    "test": "node dev/test-pathcanon.js && node dev/test-e2e-parity.js"
   },
   "dependencies": {
     "i18next": "^25.8.13",

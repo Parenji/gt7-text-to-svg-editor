@@ -9,6 +9,13 @@ import { FontData, textToSVGPath, downloadSVG, getSVGSize, formatFileSize } from
 import { optimizeSVGWithInfo } from '@/lib/svgOptimizer'
 import { useI18n, LanguageToggle } from '@/src/i18n/I18nProvider'
 
+/**
+ * Segmenti per curva nella modalita' "massima compatibilita'".
+ * 4 e' il compromesso: 2 riduce troppo la qualita' delle curve, 8 fa sforare
+ * i 15 KB gia' con 20 caratteri.
+ */
+const FLATTEN_SEGMENTS = 4
+
 export default function Home() {
   const { t, lang } = useI18n()
   const [text, setText] = useState('')
@@ -38,8 +45,58 @@ export default function Home() {
   const [downloadFeedback, setDownloadFeedback] = useState(false)
   const [showSupport, setShowSupport] = useState(false)
   const [isFirefoxMobile, setIsFirefoxMobile] = useState(false)
+  const [flattenCurves, setFlattenCurves] = useState(false)
 
-  const MAX_LENGTH = 30
+  // Limite di sicurezza sull'input. Il vero budget e' 15 KB e dipende dal
+  // font: qui evitiamo solo testi assurdamente lunghi, il resto lo comunica
+  // l'indicatore di dimensione.
+  const MAX_LENGTH = 60
+
+  // Opzioni condivise: un solo punto di verita' per anteprima, budget ed
+  // export. Prima erano tre copie separate e bastava modificarne una per
+  // ottenere un export diverso da cio' che si vede a schermo.
+  const buildOptions = useMemo(
+    () => ({
+      fontSize: 48,
+      color: mainColor,
+      backgroundColor: 'transparent',
+      skew,
+      tracking,
+      textAlign,
+      outlineMode,
+      strokeWidth,
+      fillColor,
+      useTransparentFill,
+      flattenCurves,
+      flattenSegments: FLATTEN_SEGMENTS,
+    }),
+    [mainColor, skew, tracking, textAlign, outlineMode, strokeWidth, fillColor, useTransparentFill, flattenCurves]
+  )
+
+  // Quanti caratteri entrano davvero nei 15 KB con il font e le opzioni
+  // correnti. Non stimiamo un costo medio per carattere (inaffidabile: varia
+  // di 5-6 volte fra un glifo largo e uno stretto), ma misuriamo quanto testo
+  // reale entra davvero, costruendolo un carattere alla volta.
+  const charBudget = useMemo(() => {
+    if (!font) return MAX_LENGTH
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    const limit = 15 * 1024 * 0.95
+    let budget = 0
+    for (let n = 1; n <= MAX_LENGTH; n++) {
+      // Testo di prova realistico, non una lettera sola ripetuta
+      const sample = Array.from({ length: n }, (_, i) => alphabet[i % alphabet.length]).join('')
+      try {
+        const size = optimizeSVGWithInfo(
+          textToSVGPath(sample, font.font, buildOptions)
+        ).optimizedSize
+        if (size > limit) break
+        budget = n
+      } catch {
+        break
+      }
+    }
+    return Math.max(1, budget)
+  }, [font, buildOptions])
 
   useEffect(() => {
     const ua = navigator.userAgent
@@ -52,56 +109,28 @@ export default function Home() {
   const svgSize = useMemo(() => {
     if (!text || !font) return 0
     try {
-      const svgContent = textToSVGPath(text, font.font, {
-        fontSize: 48,
-        color: mainColor,
-        backgroundColor: 'transparent',
-        skew,
-        tracking,
-        textAlign,
-        outlineMode,
-        strokeWidth,
-        fillColor,
-        useTransparentFill,
-      })
-      return getSVGSize(svgContent)
+      return getSVGSize(textToSVGPath(text, font.font, buildOptions))
     } catch {
       return 0
     }
-  }, [text, font, skew, tracking, textAlign, outlineMode, mainColor, strokeWidth, fillColor, useTransparentFill])
+  }, [text, font, buildOptions])
 
   // Ottimizzazione SVGO in tempo reale
   const optimizedSvg = useMemo(() => {
     if (!text || !font) return null
     try {
-      const svgContent = textToSVGPath(text, font.font, {
-        fontSize: 48,
-        color: mainColor,
-        backgroundColor: 'transparent',
-        skew,
-        tracking,
-        textAlign,
-        outlineMode,
-        strokeWidth,
-        fillColor,
-        useTransparentFill,
-      })
-      // Se la compressione è disabilitata, restituisci il SVG originale
+      const svgContent = textToSVGPath(text, font.font, buildOptions)
+      // Anche a compressione disattivata passiamo dalla ricostruzione canonica:
+      // e' quella che rende il file leggibile a GT7.
       if (!enableCompression) {
-        const size = getSVGSize(svgContent)
-        return {
-          optimized: svgContent,
-          originalSize: size,
-          optimizedSize: size,
-          reduction: 0,
-          reductionPercent: 0,
-        }
+        const canonical = optimizeSVGWithInfo(svgContent, { svgo: false })
+        return canonical
       }
       return optimizeSVGWithInfo(svgContent)
     } catch {
       return null
     }
-  }, [text, font, skew, tracking, textAlign, outlineMode, mainColor, strokeWidth, fillColor, useTransparentFill, enableCompression])
+  }, [text, font, buildOptions, enableCompression])
 
   const handleExport = () => {
     if (!text || text.trim().length === 0) {
@@ -118,18 +147,7 @@ export default function Home() {
       setIsOptimizing(true)
       setExportError(null)
       
-      const svgContent = textToSVGPath(text, font.font, {
-        fontSize: 48,
-        color: mainColor,
-        backgroundColor: 'transparent',
-        skew,
-        tracking,
-        textAlign,
-        outlineMode,
-        strokeWidth,
-        fillColor,
-        useTransparentFill,
-      })
+      const svgContent = textToSVGPath(text, font.font, buildOptions)
 
       // Pro export filename: [testo]-logo.svg
       const cleanText = text.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase()
@@ -329,6 +347,15 @@ export default function Home() {
                   {/* Controlli Outline (visibili solo in outline mode) */}
                   {outlineMode && (
                     <>
+                      {/* GT7 ignora lo stroke: avviso esplicito, altrimenti
+                          l'utente carica un decal che in gioco appare pieno
+                          o invisibile senza capire perche'. */}
+                      <div className="p-3 bg-yellow-900/40 border border-yellow-700 rounded-lg">
+                        <p className="text-xs text-yellow-300">
+                          {t('outlineNotSupported')}
+                        </p>
+                      </div>
+
                       {/* Spessore Stroke */}
                       <div>
                         <label className="block text-sm font-medium text-gray-300 mb-2">
@@ -488,6 +515,28 @@ export default function Home() {
                       />
                     </button>
                   </div>
+
+                  {/* Massima compatibilita': curve appiattite in segmenti */}
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <label className="text-sm font-medium text-gray-300">
+                        {t('flattenCurves')}
+                      </label>
+                      <button
+                        onClick={() => setFlattenCurves(!flattenCurves)}
+                        className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+                          flattenCurves ? 'bg-red-600' : 'bg-gray-600'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                            flattenCurves ? 'translate-x-6' : 'translate-x-1'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                    <p className="text-xs text-gray-400 mt-1">{t('flattenHint')}</p>
+                  </div>
                 </div>
               )}
             </div>
@@ -513,17 +562,24 @@ export default function Home() {
 
             {/* Visualizzazione Peso SVG Ottimizzato */}
             {optimizedSvg && (
-              <div className="flex items-center justify-between px-3 py-2 bg-gray-800 rounded-lg text-sm border border-gray-700">
-                <div className="flex items-center gap-2 text-gray-300">
-                  <FileText className="w-4 h-4" />
-                  <span>{t('svgSize')}</span>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between px-3 py-2 bg-gray-800 rounded-lg text-sm border border-gray-700">
+                  <div className="flex items-center gap-2 text-gray-300">
+                    <FileText className="w-4 h-4" />
+                    <span>{t('svgSize')}</span>
+                  </div>
+                  <span className={`font-medium ${optimizedSvg.optimizedSize > 15360 ? 'text-red-400' : 'text-green-400'}`}>
+                    {optimizedSvg.optimizedSize > 15360
+                      ? t('tooLargeForGt7', { size: (optimizedSvg.optimizedSize / 1024).toFixed(1) })
+                      : t('readyForGt7', { size: (optimizedSvg.optimizedSize / 1024).toFixed(1) })
+                    }
+                  </span>
                 </div>
-                <span className={`font-medium ${optimizedSvg.optimizedSize > 15360 ? 'text-red-400' : 'text-green-400'}`}>
-                  {optimizedSvg.optimizedSize > 15360 
-                    ? t('tooLargeForGt7', { size: (optimizedSvg.optimizedSize / 1024).toFixed(1) })
-                    : t('readyForGt7', { size: (optimizedSvg.optimizedSize / 1024).toFixed(1) })
-                  }
-                </span>
+                {font && (
+                  <p className="text-xs text-gray-400 px-1">
+                    {t('charsForFont', { max: charBudget })}
+                  </p>
+                )}
               </div>
             )}
 
@@ -547,7 +603,7 @@ export default function Home() {
                 </button>
                 {optimizedSvg.optimizedSize > 15360 && (
                   <p className="text-xs text-red-400 text-center">
-                    {t('tooLargeForGt7', { size: (optimizedSvg.optimizedSize / 1024).toFixed(1) })}
+                    {t('tooLongForGt7', { size: (optimizedSvg.optimizedSize / 1024).toFixed(1) })}
                   </p>
                 )}
               </div>
@@ -666,6 +722,7 @@ export default function Home() {
               strokeWidth={strokeWidth}
               fillColor={fillColor}
               useTransparentFill={useTransparentFill}
+              flattenCurves={flattenCurves}
             />
             
             {font && (
